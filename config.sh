@@ -29,12 +29,6 @@ if [ -z "${EVICT_COMMAND:-}" ]; then
     EVICT_COMMAND="brctl evict"
 fi
 
-# Secrets
-# ---------------------------------------------------------------
-
-# Read passphrase from 1Password
-export BORG_PASSPHRASE=$(op read "$OP_REFERENCE_PASSWORD")
-
 # Utilities
 # ---------------------------------------------------------------
 command_exists() {
@@ -83,3 +77,15 @@ printInfo() {
 printError() {
     colorOutput "red" "$1" >&2
 }
+
+# Secrets
+# ---------------------------------------------------------------
+
+# Read passphrase from 1Password (assign and export separately, as `export` would
+# hide a failure of `op`)
+require_command op
+if ! BORG_PASSPHRASE=$(op read "$OP_REFERENCE_PASSWORD"); then
+    printError "Could not read the Borg passphrase from 1Password"
+    exit 1
+fi
+export BORG_PASSPHRASE

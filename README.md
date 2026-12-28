@@ -78,5 +78,6 @@ The script loads `.env`, reads `BORG_PASSPHRASE` via `op read`, then processes e
 - `ICLOUD_BACKUP_DIRS` is newline-delimited so paths can include spaces.
 - Missing folders are skipped with an error message.
 - Each folder gets its own archive, named with the local timestamp and the folder: `YYYY-MM-DDTHH-MM-SS-<folder>` (`/`, spaces, `:`, `{` and `}` in the folder become `_`).
-- Borg warnings (e.g. a file changed during backup) are reported, but don't stop the run.
-- If a folder fails to back up, the remaining folders are still processed and the script exits with a non-zero status.
+- The Borg repository is checked before anything is downloaded. If the passphrase can't be read or the repository can't be accessed, the script stops right away.
+- Borg warnings (e.g. a file changed during backup or couldn't be read) and folders that fail to back up don't stop the run.
+- Exit status: `0` = success, `3` = finished with Borg warnings, `130` = interrupted with Ctrl-C, anything else = error (at least one folder wasn't backed up).
