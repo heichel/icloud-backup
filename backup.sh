@@ -45,6 +45,7 @@ mkdir -p "$state_dir"
 # added in that run. A single new file with an old modification time would thus make Borg
 # forget (and next time read, i.e. download) most other files. Backing up a marker file from
 # the far future along with each folder prevents this: only the marker itself is dropped.
+# It has to be backed up first, as Borg also saves the files cache at checkpoints.
 marker_file="$state_dir/files-cache-marker"
 : >"$marker_file"
 touch -t 210001010000 "$marker_file"
@@ -71,7 +72,6 @@ select_state() {
 	current_file="$state_dir/$state_key.current"
 	pending_file="$state_dir/$state_key.pending"
 	log_file="$state_dir/$state_key.log"
-	status_file="$state_dir/$state_key.status"
 }
 
 # Print "<modification time> <size> <path>" for each file, sorted for `comm`.
@@ -80,16 +80,17 @@ list_files() {
 	find "$1" -type f -exec /usr/bin/stat -f '%Fm %z %N' '{}' + | LC_ALL=C sort
 }
 
+# Returns a non-zero status if the file lists can't be written, e.g. because the disk is full.
 download_target() {
 	target_path="$1"
 
 	# Without Borg's files cache, Borg is going to read all files
 	if [ ! -f "$state_file" ] || [ ! -f "$borg_files_cache" ]; then
-		: >"$state_file"
+		true >"$state_file" || return 1
 	fi
 
-	list_files "$target_path" >"$current_file"
-	LC_ALL=C comm -13 "$state_file" "$current_file" >"$pending_file"
+	list_files "$target_path" >"$current_file" || return 1
+	LC_ALL=C comm -13 "$state_file" "$current_file" >"$pending_file" || return 1
 	printInfo "Downloading $(($(wc -l <"$pending_file"))) new or changed of $(($(wc -l <"$current_file"))) files in $target_path"
 
 	while IFS= read -r file_entry; do
@@ -118,8 +119,7 @@ save_state() {
 			gsub(/\/(\.?\/)+/, "/", path) # Borg prints normalized paths
 			if (!(path in skip) && path !~ /\/\.[^\/]*\.icloud$/) print
 		}
-	' "$log_file" "$current_file" >"$state_file.new"
-	mv "$state_file.new" "$state_file"
+	' "$log_file" "$current_file" >"$state_file.new" && mv "$state_file.new" "$state_file"
 }
 
 backup_target() {
@@ -132,22 +132,21 @@ backup_target() {
 
 	printInfo "Backing up '$target_name' to archive '$archive_name'"
 	# The default files cache mode uses the ctime, which changes on every download and evict.
-	# Borg's messages (stderr) are shown and also logged for `save_state`. Its exit code is
-	# passed on through a file, as the pipeline would hide it.
-	rm -f "$status_file"
+	# Borg's messages (stderr) are shown and also logged for `save_state`. The pipeline would
+	# hide Borg's exit code, so it is passed on through file descriptor 4.
 	{
-		{
-			create_status=0
-			BORG_FILES_CACHE_SUFFIX="$state_key" borg create --stats --show-rc \
-				--files-cache=mtime,size --list --filter=CE \
-				"$BORG_REPO::$archive_name" "$target_path" "$marker_file" 2>&1 >&3 || create_status=$?
-			echo "$create_status" >"$status_file"
-		} | (trap '' INT; tee "$log_file" >&2)
+		borg_status=$({
+			{
+				create_status=0
+				BORG_FILES_CACHE_SUFFIX="$state_key" borg create --stats --show-rc \
+					--files-cache=mtime,size --list --filter=CE \
+					"$BORG_REPO::$archive_name" "$marker_file" "$target_path" \
+					2>&1 >&3 4>&- || create_status=$?
+				echo "$create_status" >&4
+			} | (trap '' INT; tee "$log_file" >&2 4>&-)
+		} 4>&1)
 	} 3>&1
-	borg_status=130
-	if [ -s "$status_file" ]; then
-		borg_status=$(cat "$status_file")
-	fi
+	borg_status="${borg_status:-130}"
 
 	if [ "$borg_status" -eq 0 ] || is_borg_warning "$borg_status"; then
 		save_state
@@ -196,13 +195,17 @@ while IFS= read -r folder_name || [ -n "$folder_name" ]; do
 	fi
 
 	select_state "$target_path"
-	download_target "$target_path"
-	backup_target "$folder_name" "$target_path" || {
-		folder_status=$?
-		if [ "$exit_status" -ne 1 ]; then
-			exit_status=$folder_status
-		fi
-	}
+	if download_target "$target_path"; then
+		backup_target "$folder_name" "$target_path" || {
+			folder_status=$?
+			if [ "$exit_status" -ne 1 ]; then
+				exit_status=$folder_status
+			fi
+		}
+	else
+		printError "Skipping backup of '$folder_name': cannot write the file lists to $state_dir"
+		exit_status=1
+	fi
 	evict_target "$target_path"
 done
 
