@@ -77,4 +77,6 @@ The script loads `.env`, reads `BORG_PASSPHRASE` via `op read`, then processes e
 
 - `ICLOUD_BACKUP_DIRS` is newline-delimited so paths can include spaces.
 - Missing folders are skipped with an error message.
-- Archive names use local timestamp format: `YYYY-MM-DDTHH-MM-SS`.
+- Each folder gets its own archive, named with the local timestamp and the folder: `YYYY-MM-DDTHH-MM-SS-<folder>` (`/`, spaces, `:`, `{` and `}` in the folder become `_`).
+- Borg warnings (e.g. a file changed during backup) are reported, but don't stop the run.
+- If a folder fails to back up, the remaining folders are still processed and the script exits with a non-zero status.
