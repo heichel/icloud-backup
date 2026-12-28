@@ -15,7 +15,19 @@ set +a
 
 : "${BORG_REPO:?BORG_REPO must be set in .env}"
 : "${OP_REFERENCE_PASSWORD:?OP_REFERENCE_PASSWORD must be set in .env}"
-: "${ICLOUD_BACKUP_DIRS:?ICLOUD_BACKUP_DIRS must be set in .env}"
+
+# Back up the whole iCloud Drive by default
+if [ -z "${ICLOUD_BACKUP_DIRS:-}" ]; then
+    ICLOUD_BACKUP_DIRS="."
+fi
+
+ICLOUD_BATCH_SIZE_GB="${ICLOUD_BATCH_SIZE_GB:-}"
+case "$ICLOUD_BATCH_SIZE_GB" in
+    *[!0-9]* | 0*)
+        printf 'ICLOUD_BATCH_SIZE_GB must be a positive whole number\n' >&2
+        exit 1
+        ;;
+esac
 
 if [ -z "${ICLOUD_DRIVE_ROOT:-}" ]; then
     ICLOUD_DRIVE_ROOT="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
