@@ -70,6 +70,7 @@ printInfo "Starting iCloud Drive Backup"
 #       files whose modification time and size match its files cache, so files that are
 #       unchanged or part of a batch are not downloaded again.
 #   4.  Delete the remaining downloads and the temporary archives.
+# Files that were already stored locally before the backup are not deleted.
 # If the script is interrupted, the next run continues after the last finished batch.
 timestamp=$(date '+%Y-%m-%dT%H-%M-%S')
 
@@ -88,6 +89,10 @@ select_state() {
 	current_file="$state_dir/$state_key.current"
 	pending_file="$state_dir/$state_key.pending"
 	batch_file="$state_dir/$state_key.batch"
+	evicted_file="$state_dir/$state_key.evicted" # files that were evicted before the backup
+	# Those of them that have been downloaded, but not evicted again. This list is kept if the
+	# script is interrupted, so that the next run doesn't mistake them for local files.
+	downloads_file="$state_dir/$state_key.downloads"
 	paths_file="$state_dir/$state_key.paths"
 	log_file="$state_dir/$state_key.log"
 	batch_archive_prefix="icloud-batch-$state_key-"
@@ -109,8 +114,27 @@ list_paths() {
 	LC_ALL=C sed 's/^[^ ]* [^ ]* //' "$1"
 }
 
-# Update the lists of all files and of those that have to be downloaded.
+# macOS 13 and older replace an evicted file `name` with a placeholder `.name.icloud`.
+# Replace the path of a placeholder with the one of the actual file.
+restore_names() {
+	LC_ALL=C sed 's,/\.\([^/]*\)\.icloud$,/\1,'
+}
+
+# Add all files that are evicted now (see `is_evicted`) to the list of evicted files.
+remember_evicted() {
+	{
+		stat_files "$1" '%f %N' | LC_ALL=C awk '
+			int($1 / 1073741824) % 2 == 1 || /\/\.[^\/]*\.icloud$/ { sub(/^[^ ]* /, ""); print }
+		' | restore_names
+		if [ -f "$evicted_file" ]; then
+			cat "$evicted_file"
+		fi
+	} | LC_ALL=C sort -u >"$evicted_file.new" && mv "$evicted_file.new" "$evicted_file"
+}
+
+# Update the lists of all files, of those that have to be downloaded and of evicted ones.
 find_pending_files() {
+	remember_evicted "$1" || return 1
 	list_files "$1" >"$current_file" || return 1
 	LC_ALL=C comm -13 "$state_file" "$current_file" >"$pending_file"
 }
@@ -135,21 +159,54 @@ wait_for_download() {
 }
 
 download_files() {
+	# Remember what is going to be downloaded
+	list_paths "$1" | restore_names | LC_ALL=C sort >"$paths_file" || return 1
+	{
+		LC_ALL=C comm -12 "$paths_file" "$evicted_file"
+		if [ -f "$downloads_file" ]; then
+			cat "$downloads_file"
+		fi
+	} | LC_ALL=C sort -u >"$downloads_file.new" || return 1
+	mv "$downloads_file.new" "$downloads_file" || return 1
+
 	list_paths "$1" >"$paths_file" || return 1
 	for_each_path "$DOWNLOAD_COMMAND" <"$paths_file"
 	for_each_path wait_for_download "Could not download" <"$paths_file"
 }
 
+# Evict the files of a list, except for those that were stored locally before the backup.
 evict_files() {
-	list_paths "$1" | for_each_path "$EVICT_COMMAND"
+	list_paths "$1" | restore_names | LC_ALL=C sed 's/^/0 /' | evict_downloaded
 }
 
-# Evict all files of a folder that are stored locally (see `is_evicted`).
+# Evict all files of a folder that are stored locally now, but weren't before the backup.
 evict_target() {
-	printInfo "Evicting local downloads for $1"
-	stat_files "$1" '%f %N' |
-		LC_ALL=C awk 'int($1 / 1073741824) % 2 == 0 { sub(/^[^ ]* /, ""); print }' |
-		for_each_path "$EVICT_COMMAND"
+	printInfo "Evicting downloaded files in $1"
+	stat_files "$1" '%f %N' | evict_downloaded
+}
+
+# Remove the files of a list from the list of downloads after evicting them.
+forget_downloads() {
+	list_paths "$1" | restore_names | LC_ALL=C sort |
+		LC_ALL=C comm -13 - "$downloads_file" >"$downloads_file.new" &&
+		mv "$downloads_file.new" "$downloads_file"
+}
+
+# Reads "<flags> <path>" lines from stdin and evicts the files that are stored locally now,
+# but weren't before the backup. This doesn't write any files, as the disk might be full.
+evict_downloaded() {
+	{
+		for list in "$evicted_file" "$downloads_file"; do
+			if [ -f "$list" ]; then
+				LC_ALL=C sed 's/^/was_evicted /' "$list"
+			fi
+		done
+		cat
+	} | LC_ALL=C awk '
+		{ path = $0; sub(/^[^ ]* /, "", path) }
+		$1 == "was_evicted" { was_evicted[path] = 1; next }
+		int($1 / 1073741824) % 2 == 0 && path in was_evicted { print path }
+	' | for_each_path "$EVICT_COMMAND"
 }
 
 # Print the maximum size of a batch in bytes: by default half of the free disk space, as
@@ -246,6 +303,7 @@ backup_batches() {
 			return 1
 		}
 		evict_files "$batch_file"
+		forget_downloads "$batch_file" || return 1
 		batch_number=$((batch_number + 1))
 	done
 }
@@ -286,6 +344,8 @@ delete_batch_archives() {
 backup_target() {
 	target_name="$1"
 	target_path="$2"
+
+	rm -f "$evicted_file" # left over from an interrupted run
 
 	# Without Borg's files cache, Borg is going to read all files
 	if [ ! -f "$state_file" ] || [ ! -f "$borg_files_cache" ]; then
@@ -360,7 +420,8 @@ while IFS= read -r folder_name || [ -n "$folder_name" ]; do
 		fi
 	}
 	evict_target "$target_path"
-	rm -f "$current_file" "$pending_file" "$paths_file" "$batch_file" "$batch_file.all" "$batch_file.done"
+	rm -f "$current_file" "$pending_file" "$paths_file" "$batch_file" "$batch_file.all" "$batch_file.done" \
+		"$evicted_file" "$evicted_file.new" "$downloads_file" "$downloads_file.new"
 done
 
 if [ "$exit_status" -eq "$EXIT_WARNING" ]; then

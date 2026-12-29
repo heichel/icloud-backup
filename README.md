@@ -9,7 +9,7 @@ The script scans the whole iCloud Drive (or only the folders in `ICLOUD_BACKUP_D
 1. Finds the files that are new or changed since the last backup
 2. Splits them into batches that fit on your disk. If there is more than one, each batch except for the last is downloaded (materialized), stored in a temporary Borg archive and evicted again
 3. Downloads the remaining files and runs `borg create` to create the actual archive. It always contains all files, but Borg reuses the data of unchanged files and of the batches without reading them
-4. Evicts local copies to free disk space and deletes the temporary archives
+4. Evicts the downloaded files to free disk space and deletes the temporary archives. Files that were already available offline before the backup stay available
 
 Usually, there are only a few changes, so there is just one batch and no temporary archive.
 
@@ -67,7 +67,7 @@ Optional variables:
   `$HOME/Library/Mobile Documents/com~apple~CloudDocs`
 - `DOWNLOAD_COMMAND`: command used before backup for each new or changed file;
   defaults to `brctl download` (recommendation: use `cloudfile materialize-sync`)
-- `EVICT_COMMAND`: command used after backup for each file;
+- `EVICT_COMMAND`: command used after backup for each file that wasn't available offline before;
   defaults to `brctl evict` (recommendation: use `cloudfile evict`)
 
 Example:
@@ -92,7 +92,7 @@ The script loads `.env`, reads `BORG_PASSPHRASE` via `op read`, then backs up iC
 
 ## Notes
 
-- All local copies are evicted after the backup, including those of files that were already downloaded before.
+- Only files that were evicted before the backup are evicted again. If the script is interrupted, the next run evicts what was left over.
 - iCloud's trash is not backed up. Neither is data that apps store in their own iCloud folders outside of `ICLOUD_DRIVE_ROOT` (e.g. Pages or Obsidian).
 - `ICLOUD_BACKUP_DIRS` is newline-delimited so paths can include spaces.
 - Missing folders are skipped with an error message.
